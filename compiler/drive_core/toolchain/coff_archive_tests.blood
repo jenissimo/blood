@@ -1,0 +1,102 @@
+namespace blood.drive_core
+
+test "COFF archives rename each internal definition and keep only the public C spellings" {
+    let map = coff_archive_renames("answer\nblood_thread_enter\n__blood_rt_tls\nshared_glue\n", ["answer"], "alpha")?
+    assert !map.contains("answer")
+    assert map.contains("blood_thread_enter alpha_thread_enter\n")
+    assert map.contains("__blood_rt_tls __blood$$alpha$$__blood_rt_tls\n")
+    assert map.contains("shared_glue __blood$$alpha$$shared_glue\n")
+    assert (try coff_archive_renames("", ["alpha_thread_enter"], "alpha")) is .Err(.Cc)
+    assert (try coff_archive_renames("bad name\n", [], "alpha")) is .Err(.Cc)
+    assert (try coff_archive_renames("bad#name\n", [], "alpha")) is .Err(.Cc)
+}
+
+test "COFF archives refuse bitcode and link-only inputs before touching the output" {
+    provide { std.os.Libc } {
+        let plan = LinkPlan { objects: ["app.obj"], out_path: "app.lib", kind: .StaticLib, target: WINDOWS_X64 }
+        assert link_static_archive_unsupported(plan, LinkInputs { libs: ["user32"] }) is .Some(_)
+        for mode in [LtoMode.Thin, LtoMode.Full] {
+            let bitcode = LinkPlan { knobs: LinkKnobs { lto: mode }, ..plan.clone() }
+            assert link_static_archive_unsupported(bitcode, LinkInputs {}) is .Some(why) && why.contains("--lto off")
+        }
+        if physical_host_target() != WINDOWS_X64 { return }
+        let dir = scratch_work_dir("coff-archive")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app.lib"
+        let missing = LinkPlan { objects: ["$dir/missing.obj"], out_path: out.clone(), ..plan }
+        write_file_bytes(out, b"old")?
+        let sc = LinkScratch.of(out, 42, 1)
+        write_file_bytes(sc.tmp, b"keep")?
+        assert link_test_archive_outcome(missing, sc) == std.os.EEXIST
+        assert link_test_read_text(sc.tmp)? == "keep"
+        assert !std.os.exists(sc.rsp)?
+        assert !std.os.exists("${sc.rsp}.d")?
+        let fresh = LinkScratch.of(out, 42, 2)
+        assert link_test_archive_outcome(missing, fresh) == std.os.ENOENT
+        assert link_test_read_text(out)? == "old"
+        assert !std.os.exists(fresh.tmp)?
+        assert !std.os.exists(fresh.rsp)?
+        assert !std.os.exists("${fresh.rsp}.d")?
+    }
+}
+
+test "COFF archives preserve native directives and isolate TLS across two libraries in a C host" {
+    if physical_host_target() != WINDOWS_X64 { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("coff-static")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc = cc_program()
+        let disk = system_disk()
+        for (name, id) in [("alpha", 10u64), ("beta", 20u64)] {
+            let src = """
+                __declspec(thread) int state;
+                extern int helper(void), fallback(void);
+                #pragma comment(linker, "/alternatename:fallback=default_fallback")
+                int default_fallback(void) { return $id; }
+                __declspec(dllexport) int blood_last_trap_code(void) { return state; }
+                __declspec(dllexport) int ${name}_go(int x) { state = x; return x + helper() + fallback(); }
+                """
+            write_rsp("$dir/$name.c", src)?
+            write_rsp("$dir/helper.c", "#pragma comment(lib, \"kernel32.lib\")\nint helper(void) { return $id; }\n")?
+            assert run_cmd_ok([cc.clone(), "-c", "$dir/$name.c", "-o", "$dir/$name obj.obj"])
+            assert run_cmd_ok([cc.clone(), "-c", "$dir/helper.c", "-o", "$dir/helper.obj"])
+            let output = "$dir/$name.lib"
+            write_file_bytes("$output.pdb", b"user")?
+            let plan = LinkPlan {
+                objects: ["$dir/$name obj.obj"], out_path: output.clone(), target: WINDOWS_X64,
+                kind: .StaticLib, export_symbols: .Some(["${name}_go"]), rt_prefix: name.clone(),
+            }
+            let inputs = LinkInputs { native_objs: ["$dir/helper.obj"] }
+            let _ = link_objects_with(plan, inputs, cc)?
+            assert link_test_read_text("$output.pdb")? == "user"
+            let bytes = disk_read(mut disk, output)?
+            let .Some(ar) = binfmt.parse_ar(bytes.view_of()) else { assert false; return }
+            assert !ar.thin
+            assert ar.members.len() == 4
+            assert ar.members[0].is_symbol_table
+            assert ar.members[1].is_symbol_table
+            assert ar.members[2].name == "$name obj.obj"
+            assert ar.members[3].name == "helper.obj"
+            assert link_bytes_has(bytes.view_of(), "__blood$$${name}$$state")
+            assert !link_bytes_has(bytes.view_of(), "/EXPORT:")
+            assert link_bytes_has(bytes.view_of(), "/alternatename:__blood$$${name}$$fallback=__blood$$${name}$$default_fallback")
+            assert link_bytes_has(bytes.view_of(), "kernel32.lib")
+            let _ = link_objects_with(plan, inputs, cc)?
+            assert std.bytes.eq(bytes.view_of(), disk_read(mut disk, output)?.view_of())
+        }
+        write_rsp("$dir/main.c", """
+            int alpha_go(int), beta_go(int);
+            int alpha_last_trap_code(void), beta_last_trap_code(void);
+            int main(void) {
+                if (alpha_go(1) != 21 || beta_go(2) != 42) return 1;
+                return alpha_last_trap_code() != 1 || beta_last_trap_code() != 2;
+            }
+            """)?
+        let link = std.sys.argv_command([cc, "-fuse-ld=lld", "$dir/main.c", "$dir/alpha.lib", "$dir/beta.lib", "-o", "$dir/app.exe"])
+        let linked = provide { std.sys.SystemProcess } { std.sys.Process.run_status(link)? }
+        if exit_code(linked.status) != 0 { std.os.eprint(linked.stderr)? }
+        assert exit_code(linked.status) == 0
+        assert run_cmd_ok(["$dir/app.exe"])
+        assert !std.os.exists("$dir/app.lib")?
+    }
+}

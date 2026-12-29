@@ -429,7 +429,26 @@ priv fn lp_hash_system_toolchain(
             }
         }
     } else if pf.windows {
-        if !(kind is .StaticLib) {
+        if kind is .StaticLib {
+            // The product key owns rt_prefix. Include the optional renamer's symbol tool
+            // whenever present so a changed tool or a missing one invalidates a warm build.
+            let tools = blood.drive_core.coff_archive_tools(pf.eff_cc) ?? return .None
+            let .Some(ar) = tool_content(cache_dir, tools.ar, "coff-ar") else { return .None }
+            native_field(mut m, "coff-ar:${tools.ar}:${ar.hex()}")
+            if tools.objcopy is .Some(path) {
+                let .Some(copy) = tool_content(cache_dir, path, "coff-objcopy") else { return .None }
+                native_field(mut m, "coff-objcopy:$path:${copy.hex()}")
+            } else {
+                native_field(mut m, "coff-objcopy:none")
+            }
+            if tools.nm is .Some(path) {
+                let .Some(nm) = tool_content(cache_dir, path, "coff-nm") else { return .None }
+                native_field(mut m, "coff-nm:$path:${nm.hex()}")
+            } else {
+                native_field(mut m, "coff-nm:none")
+            }
+            return .Some(LpToolchain { resolved_cc: .Some(PinnedCc { canon: resolved_cc, invoked: invoked_cc, hash: ch }), win_tc_lib_dirs })
+        } else {
             let tf = blood.drive_core.link_effective_target_flag(pf.parsed_target)
             let .Some(cfg) = c_driver_clang_config(cache_dir, pf.eff_cc, resolved_cc, invoked_cc, ch, tf) else {
                 return .None
@@ -1175,10 +1194,10 @@ pub fn prove_native_inputs(
 
     let dirs = lp_resolve_search_dirs(pf, tc.win_tc_lib_dirs, ld.user_ldirs, is_system)
     if !lp_hash_libraries(pf, dirs.ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) { return .None }
-    if pf.windows && !lp_hash_win_crt_libs(pf, dirs.win_sys_ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
+    if pf.windows && !(kind is .StaticLib) && !lp_hash_win_crt_libs(pf, dirs.win_sys_ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
         return .None
     }
-    if pf.windows && !lp_hash_win_res(pf, mut disk, mut m) {
+    if pf.windows && !(kind is .StaticLib) && !lp_hash_win_res(pf, mut disk, mut m) {
         return .None
     }
     if (pf.elf || pf.apple) && !(kind is .StaticLib) && !lp_hash_posix_implicit_libs(pf, kind, tc.resolved_cc, dirs.ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {

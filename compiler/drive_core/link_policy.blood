@@ -92,6 +92,26 @@ pub fn link_is_image(kind: LinkKind) -> bool {
 /// Whether `kind` is a static archive: objects and their symbol table, never a linked image.
 pub fn link_is_archive(kind: LinkKind) -> bool { kind is LinkKind.StaticLib }
 
+/// Only PE images own a Windows staging directory, PDB and possible DLL import library.
+pub fn link_is_pe(target: Target, kind: LinkKind) -> bool {
+    target.is_coff() && link_is_image(kind)
+}
+
+/// Both the CLI preflight and archive writer must agree on supported slices and bitcode.
+pub fn staticlib_target_refusal(target: Target, shown: str, lto: LtoMode) -> Option<str> {
+    if target == WINDOWS_X64 {
+        if !(lto is .Off) {
+            return .Some("Windows x64 static libraries require native COFF objects for link.exe. Use --lto off")
+        }
+        return .None
+    }
+    if link_is_linux_elf(target) || link_is_apple_arm64(target) { return .None }
+    if link_is_apple(target) {
+        return .Some("--staticlib supports Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64). '$shown' is not one of them")
+    }
+    .Some("--staticlib supports arm64 Apple, Linux ELF and Windows x64 targets only. '$shown' is not supported")
+}
+
 /// Everything a package's `Link` adds to a link beyond its objects: the native C/ObjC objects
 /// `compiler/emit/native.blood` built, and the `-L`, `-l`, `-framework` and ld-flag inputs its manifest
 /// declares. Empty links exactly the objects `LinkPlan` names.

@@ -409,18 +409,13 @@ pub fn apple_xcrun_find(tool: str, fallback: str) -> str needs { std.os.Libc } {
     apple_xcrun_find_opt(tool) ?? fallback
 }
 
-/// Why a static archive refused: only arm64 Apple Mach-O and Linux ELF targets are supported,
-/// an archive cannot carry a package's link-only inputs (those belong to the linking binary), and
+/// An archive cannot carry a package's link-only inputs (those belong to the linking binary), and
 /// Apple `ld -r` drops DWARF from LTO inputs (leaving dangling `N_OSO` entries such as `/tmp/lto.o`).
 priv fn link_static_archive_unsupported(plan: view LinkPlan, inputs: LinkInputs) -> Option<str> needs { std.os.Libc } {
     let target = plan.target
     let is_apple = target.obj_format() is compiler.ObjFormat.MachO
-    let is_linux = link_is_linux_elf(target)
-    if !is_apple && !is_linux {
-        return Option<str>.Some("static archives are supported for arm64 Apple and Linux ELF targets only; target '${target.triple()}' has no static archive writer")
-    }
-    if is_apple && !link_is_apple_arm64(target) {
-        return Option<str>.Some("static archives support Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); target '${target.triple()}' is not one of them")
+    if staticlib_target_refusal(target, target.triple(), plan.knobs.lto) is .Some(why) {
+        return .Some(why)
     }
     if is_apple && plan.debug_symbols && staticlib_needs_lto_prelink(plan) {
         return .Some("--symbols cannot preserve DWARF in an Apple LTO static archive; use --lto off")
@@ -695,16 +690,19 @@ priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrel
     argv
 }
 
-/// Build a static `.a` archive with a symbol table (no image, no signature): arm64 Apple targets
+/// Build a static archive with a symbol table (no image, no signature): arm64 Apple targets
 /// use the selected Apple `libtool`, first running `ld -r` when `--rt-prefix` or LTO is active
 /// (lowering ThinLTO/FullLTO bitcode to a native Mach-O `prelink.o` with the compiler driver's
 /// matching `libLTO.dylib`, staged under a fixed basename inside an exclusive directory so no pid
 /// or nonce leaks into the archive header). Linux ELF targets delegate to
-/// [[link_elf_static_archive]]. The binary linking the archive supplies system libraries, the SDK,
-/// and any code signature.
+/// [[link_elf_static_archive]] and Windows x64 to [[link_coff_static_archive]]. The binary linking
+/// the archive supplies system libraries, the SDK and any code signature.
 pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if link_static_archive_unsupported(plan, inputs) is Option.Some(why) {
         fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr: why }
+    }
+    if plan.target.is_coff() {
+        return link_coff_static_archive(plan, inputs, cc_path, scratch, started_ns)?
     }
     if plan.target.is_elf() {
         return link_elf_static_archive(plan, inputs, cc_path, scratch, started_ns)?

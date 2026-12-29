@@ -55,7 +55,7 @@ priv fn link_scratch_lease_cleanup(move lease: LinkScratchLease) needs { std.os.
 }
 
 /// Exclusively create this attempt's private `0700` scratch directory (and Windows PE stage dir
-/// when targeting COFF) through [[link_create_pinned_stage_dir]], pinning empty directories via
+/// for PE images) through [[link_create_pinned_stage_dir]], pinning empty directories via
 /// `O_NOFOLLOW` + `FileId`, stamping `.blood-stage-owner` leases, and failing `EEXIST` without
 /// touching pre-existing entries.
 priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs) -> (LinkScratch, LinkScratchLease) needs { std.os.Libc } fails { std.os.Errno } {
@@ -65,7 +65,7 @@ priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInpu
     let pinned_scratch = link_create_pinned_stage_dir(path_parent_dir(scratch_dir), path_basename(scratch_dir), scratch_dir, scratch_payload)?
     let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
     scratch.scratch_dir = .Some(scratch_dir)
-    let pinned_pe: Option<PinnedStageDir> = if plan.target.is_coff() {
+    let pinned_pe: Option<PinnedStageDir> = if link_is_pe(plan.target, plan.kind) {
         let pdb_mode = WinPdbMode.for_profile(plan.target.profile(), inputs.ld_flags)
         let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, pdb_mode)
         let pe_ok_name = !std.text.eq_ignore_ascii_case(link_trim_win_trailing_dots_spaces(path_basename(plan.out_path)), LINK_STAGE_OWNER_FILE)
@@ -386,14 +386,14 @@ fn direct_link_command(
 }
 
 /// Run `cmd` through `std.sys.Process`, mapping spawn failure to `LinkFault.Spawn` and nonzero
-/// exit status to `LinkFault.Cc`. Returns exit-0 stderr for callers that inspect or forward it.
-priv fn link_run_process(cmd: std.sys.Command, at: str) -> str needs { std.sys.Process } fails { LinkFault } {
+/// exit status to `LinkFault.Cc`. Returns the process output on success.
+priv fn link_run_process(cmd: std.sys.Command, at: str) -> std.sys.Output needs { std.sys.Process } fails { LinkFault } {
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { path, .. } => fail LinkFault.Spawn { at: at.clone(), path }
     }
     let exit: u32 = exit_code(out.status)
     if exit != 0u32 { fail LinkFault.Cc { at: at.clone(), exit, stderr: out.stderr } }
-    out.stderr
+    out
 }
 
 /// Append the cc prerequisite hint for `prog` to `stderr` when `cc_target` is known and
@@ -417,7 +417,7 @@ priv fn link_run_tool(
 ) needs { std.os.Libc } fails { LinkFault } {
     let stderr: str = provide { std.sys.SystemProcess } {
         try {
-            link_run_process(cmd, at)?
+            link_run_process(cmd, at)?.stderr
         } catch {
             LinkFault.Spawn { path, .. } => {
                 let shown = match cc_target {

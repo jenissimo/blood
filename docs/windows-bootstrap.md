@@ -1,7 +1,6 @@
 # Blood on Windows
 
-Windows x86-64 (`x86_64-pc-windows-msvc`) is experimental in `0.x`. Blood runs there as a native
-program: no MinGW, no POSIX layer, no C shims.
+Native Windows x86-64 (`x86_64-pc-windows-msvc`) is experimental in `0.x`.
 
 | Part | State |
 |---|---|
@@ -9,9 +8,8 @@ program: no MinGW, no POSIX layer, no C shims.
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
 | Windows on ARM64 | Cross-compiles. On one laptop, 0.0.22 [passed the ABI checks and built Blood](https://github.com/anomalyco/blood/issues/3610). Not run in CI. |
 
-If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a
-`blood-<version>-windows-x86_64.zip`, [install it from a release](#install-it). Otherwise, build
-Blood yourself.
+[Install](#install-it) the [latest Windows x86-64 zip](https://github.com/anomalyco/blood/releases/latest)
+if available, or build from source.
 
 ## What you need
 
@@ -31,18 +29,16 @@ Blood yourself.
 
 ## Build it from source
 
-The first compiler comes from a machine that already runs Blood.
-
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. No Clang is needed there;
-   `bootstrap.ps1` runs it on Windows:
+1. On macOS, Linux or WSL2 with Blood installed, emit LLVM IR from a checkout.
+   `bootstrap.ps1` runs Clang on Windows.
 
    ```sh
    blood load --stage-only .
    blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
-2. Copy `ir-win` to Windows. Open Visual Studio's x64 Native Tools prompt (its plain developer prompts
-   target 32-bit x86), start `powershell`, and build the first compiler:
+2. Copy `ir-win` to Windows. Start `powershell` in Visual Studio's x64 Native Tools prompt
+   (the default targets x86) and build the seed compiler.
 
    ```powershell
    powershell -File ir-win\bootstrap.ps1
@@ -84,10 +80,9 @@ pwsh -File tools/install/install.ps1 -ArchivePath "dist\blood-$version-windows-x
     -ChecksumsPath dist\SHA256SUMS.txt
 ```
 
-The installer checks the archive's SHA-256 first, needs no administrator rights, installs into
-`%LOCALAPPDATA%\Programs\Blood`, and adds its `bin` to your user `PATH`. Open a new window to use it.
-`-InstallRoot <dir>` picks another directory and `-NoPathUpdate` leaves `PATH` alone. Unset
-`BLOOD_STD_STORE` if you set it above, so `blood` uses the library it was installed with.
+The installer checks SHA-256, writes to `%LOCALAPPDATA%\Programs\Blood` (or `-InstallRoot <dir>`)
+without admin rights and adds `bin` to the user `PATH` unless given `-NoPathUpdate`.
+Open a new shell with `BLOOD_STD_STORE` unset to use the installed library.
 
 ## Write a program
 
@@ -99,12 +94,24 @@ blood build hello.main -o hello.exe
 .\hello.exe
 ```
 
-`blood build` links with `lld-link.exe` against the Windows C runtime (UCRT). It embeds a manifest that
-turns on UTF-8 and long paths, plus per-monitor scaling for desktop apps. For a DLL that C can call:
+`blood build` uses `lld-link.exe` and UCRT. The manifest enables UTF-8, long paths and per-monitor
+scaling for desktop apps. To build a DLL for C:
 
 ```powershell
 blood build my_lib --emit cdylib --emit-header my_lib.h -o my_lib.dll
 ```
+
+## Static libraries
+
+Use `llvm-ar` and an x64 Native Tools prompt. Include `mylib.h` in `host.c`.
+
+```bat
+blood build mylib --emit staticlib --lto off --emit-header mylib.h -o mylib.lib
+cl host.c mylib.lib synchronization.lib
+```
+
+Add system libraries as needed. For multiple archives, use unique exports and distinct
+non-default `--rt-prefix` values (needs `llvm-nm` and `llvm-objcopy`).
 
 ## Check a change
 
