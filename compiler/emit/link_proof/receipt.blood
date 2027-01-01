@@ -244,7 +244,7 @@ priv fn lp_plan_output_companions(
         absent.push(dst_abi)
     }
 
-    if plan.target.is_coff() {
+    if blood.drive_core.link_is_pe(plan.target, plan.kind) {
         let src_dir = blood.drive_core.path_parent_dir(src_out)
         let dst_dir = blood.drive_core.path_parent_dir(plan.out_path)
         let stem = lp_windows_stem(blood.drive_core.path_basename(plan.out_path), plan.kind)
@@ -292,7 +292,7 @@ priv fn lp_plan_output_companions(
 /// Because `LinkPlan` carries no `ld_flags`, Windows `<stem>.pdb` is inspected as
 /// [[blood.drive_core.WinPdbMode.Managed]] so an unexpected sibling `.pdb` fails closed when
 /// `!keep_syms`; staged links with explicit `/PDB:` flags go through [[link_package_with_proof]].
-/// Blood manages no PDB for other COFF targets, so a `.pdb` beside their image is ignored.
+/// A COFF archive owns no PDB. An unrelated sibling `.pdb` is ignored.
 pub fn capture_output_receipt(
     plan: blood.drive_core.LinkPlan,
     header_path: Option<str>,

@@ -1,0 +1,91 @@
+namespace blood.drive_core;
+
+pub fn is_llvm_bitcode(b: [u8]) -> bool {
+    std.bytes.starts_with(b, [0x42u8, 0x43u8, 0xc0u8, 0xdeu8])
+        || std.bytes.starts_with(b, [0xdeu8, 0xc0u8, 0x17u8, 0x0bu8])
+}
+
+priv fn is_coff_machine(m: u16) -> bool {
+    m == 0x8664u16 || m == 0xAA64u16 || m == 0xA641u16 || m == 0xA64Eu16 || m == 0x014Cu16 || m == 0x01C4u16
+}
+
+@derive(Copy, Eq)
+pub struct CoffSectionTable {
+    pub offset: u64
+    pub count: u64
+    pub strtab_off: u64
+    pub has_strtab: bool
+    pub symtab_valid: bool
+}
+
+@derive(Copy, Eq)
+pub enum CoffImportPolicy { Reject, AllowShort }
+
+@derive(Copy, Eq)
+pub enum CoffHeaderKind {
+    Invalid
+    ShortImport
+    Object(CoffSectionTable)
+}
+
+/// Shared COFF header classifier for `.drectve`, init sections and archive construction.
+/// Rejects LLVM bitcode, `/bigobj` (`Version == 2`), LTCG/CIL (`Version == 1`), standalone
+/// `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) or empty zeroed headers, and out-of-bounds short
+/// import payloads or section tables.
+pub fn coff_classify_header(b: [u8], imports: CoffImportPolicy) -> CoffHeaderKind {
+    if b.len() < 20 || is_llvm_bitcode(b) { return .Invalid }
+    let sig1 = std.bytes.load_u16_le(b, 0)
+    let sig2 = std.bytes.load_u16_le(b, 2)
+    if sig1 == 0u16 && sig2 == 0xFFFFu16 {
+        if imports is .Reject { return .Invalid }
+        let ver = std.bytes.load_u16_le(b, 4)
+        let mach = std.bytes.load_u16_le(b, 6)
+        let data_size = std.bytes.load_u32_le(b, 12).to_u64()
+        let type_info = std.bytes.load_u16_le(b, 18)
+        if ver != 0u16 || !is_coff_machine(mach) || data_size == 0 || data_size > b.len() - 20 {
+            return .Invalid
+        }
+        if !coff_short_import_names_valid(b[20..(20 + data_size)], type_info) { return .Invalid }
+        return .ShortImport
+    }
+    let symtab_off = std.bytes.load_u32_le(b, 8).to_u64()
+    let num_syms = std.bytes.load_u32_le(b, 12).to_u64()
+    // `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) is used by MSVC CRT alias/metadata archive
+    // members (`oldnames.lib`, `msvcrt.lib`, `libcmt.lib`); reject it standalone or when empty.
+    if sig1 == 0u16 {
+        if imports is .Reject || (sig2 == 0u16 && num_syms == 0) { return .Invalid }
+    } else if !is_coff_machine(sig1) {
+        return .Invalid
+    }
+    let count = sig2.to_u64()
+    let opt_size = std.bytes.load_u16_le(b, 16).to_u64()
+    let offset = 20u64 + opt_size
+    if offset > b.len() || count > (b.len() - offset) / 40u64 { return .Invalid }
+    let headers_end = offset + count * 40u64
+    let has_strtab = symtab_off >= headers_end && symtab_off <= b.len() && num_syms <= (b.len() - symtab_off) / 18u64
+    let symtab_valid = if symtab_off == 0 { num_syms == 0 } else { has_strtab }
+    let strtab_off = if has_strtab { symtab_off + num_syms * 18u64 } else { 0u64 }
+    .Object(CoffSectionTable { offset, count, strtab_off, has_strtab, symtab_valid })
+}
+
+/// Validate the `Type`/`NameType` bitfield and NUL-terminated payload of a COFF
+/// `IMPORT_OBJECT_HEADER` (`Version == 0`): `SymbolName\0DllName\0` for `NameType` 0..=3, or
+/// `SymbolName\0DllName\0ExportName\0` for `IMPORT_OBJECT_NAME_EXPORTAS` (4, used by ARM64EC).
+priv fn coff_short_import_names_valid(data: [u8], type_info: u16) -> bool {
+    let import_type = type_info & 0x3u16
+    let name_type = (type_info >> 2) & 0x7u16
+    let reserved = type_info >> 5
+    if import_type > 2u16 || reserved != 0u16 { return false }
+    let expected: u64 = if name_type <= 3u16 { 2u64 } else if name_type == 4u16 { 3u64 } else { return false }
+    if data.len() < expected * 2u64 || data[data.len() - 1] != 0u8 { return false }
+    let parts: u64 = 0
+    let seg_start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            if i == seg_start { return false }
+            parts += 1
+            seg_start = i + 1
+        }
+    }
+    parts == expected && std.bytes.is_valid_utf8(data)
+}

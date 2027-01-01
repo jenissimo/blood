@@ -1,0 +1,181 @@
+/// Native Windows x64 archives for link.exe and lld-link.
+namespace blood.drive_core;
+
+/// The writer and the native-input proof resolve the same archiver and object tools.
+/// Only a non-default runtime prefix needs llvm-nm and llvm-objcopy.
+pub struct CoffArchiveTools {
+    pub ar: str
+    pub objcopy: Option<str>
+    pub nm: Option<str>
+}
+
+pub fn coff_archive_tools(cc_path: str) -> CoffArchiveTools needs { std.os.Libc } fails { LinkFault } {
+    CoffArchiveTools {
+        ar: find_host_tool_for_cc("llvm-ar", .Llvm, cc_path) ?? fail .Spawn {
+            at: "Windows static archive", path: "llvm-ar (${host_tool_install_hint("llvm-ar")})",
+        },
+        objcopy: find_host_tool_for_cc("llvm-objcopy", .Llvm, cc_path),
+        nm: find_host_tool_for_cc("llvm-nm", .Llvm, cc_path),
+    }
+}
+
+priv fn coff_private_name(prefix: str, sym: str) -> str { "__blood$$${prefix}$$${sym}" }
+
+/// COFF has no relocatable partial link. Rename each defined external and all of its references
+/// together across the archive, including TLS and COMDATs. Imported names never enter the map.
+/// Keep the user exports verbatim and use the header's spelling for the five public hooks.
+priv fn coff_archive_renames(symbols: str, exports: Vec<str>, prefix: str, aliases: Vec<str> = []) -> str fails { LinkFault } {
+    let keep = cdylib_export_allowlist_for(exports, "")
+    let hooks = cdylib_host_hooks_for(prefix)
+    let out = ""
+    for i in 0..hooks.len() {
+        if exports.contains(hooks[i]) {
+            fail .Cc { at: "Windows static archive", exit: 1, stderr: "@export '${hooks[i]}' conflicts with --rt-prefix $prefix" }
+        }
+        out.push("${CDYLIB_HOST_HOOKS[i]} ${hooks[i]}\n")
+    }
+    let names = symbols.lines()
+    for alias in aliases { names.push(alias.clone()) }
+    let seen = Set.new<str>()
+    for sym in names {
+        if sym == "" || keep.contains(sym) || !seen.insert_str_view(sym) { continue }
+        // llvm-objcopy separates names on whitespace and treats '#' as a comment.
+        for i in 0..sym.len() {
+            if sym.byte(i) <= ' ' || sym.byte(i) == '#' {
+                fail .Cc { at: "Windows static archive", exit: 1, stderr: "cannot rename '$sym' with --rt-prefix" }
+            }
+        }
+        out.push("$sym ${coff_private_name(prefix, sym)}\n")
+    }
+    out
+}
+
+/// LLVM writes DLL exports and weak runtime fallbacks into the same section. Keep fallback
+/// resolution at final link time, including the otherwise undefined left side of each alias
+/// in the rename map. Only generated Blood objects go through this pass.
+priv fn coff_archive_directives(raw: [u8], prefix: str, mut aliases: Vec<str>) -> Option<str> {
+    let text = (try std.bytes.to_str_ascii(raw)).ok() ?? return .None
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) <= ' ' { i += 1; continue }
+        let start = i
+        let quoted = false
+        while i < text.len() {
+            let c = text.byte(i)
+            if !quoted && c <= ' ' { break }
+            if c == '"' { quoted = !quoted }
+            i += 1
+        }
+        if quoted { return .None }
+        let token = text[start..i]
+        if token.starts_with("/EXPORT:") { continue }
+        let alt = "/alternatename:"
+        if prefix != "" && token.starts_with(alt) {
+            let pair = (try std.text.split_once(token[alt.len()..token.len()], "=")).ok() ?? return .None
+            if pair.before == "" || pair.after == "" { return .None }
+            aliases.push(pair.before.clone())
+            aliases.push(pair.after.clone())
+            out.push(" $alt${coff_private_name(prefix, pair.before)}=${coff_private_name(prefix, pair.after)}")
+        } else {
+            out.push(" $token")
+        }
+    }
+    .Some(out)
+}
+
+/// Preserve the original COFF section flags, relocations and symbol offsets. A longer
+/// directive list goes at EOF, avoiding a shift of every other section in the object.
+priv fn coff_archive_patch(mut obj: std.bytes.Bytes, prefix: str, mut aliases: Vec<str>) -> Option<bool> {
+    let .Object(tbl) = coff_classify_header(obj.view_of(), .Reject) else { return .None }
+    if obj.len() > std.u32.MAX.to_u64() || std.bytes.load_u16_le(obj.view_of(), 0) != 0x8664u16 { return .None }
+    let changed = false
+    for i in 0..tbl.count {
+        let sh = tbl.offset + i * 40u64
+        if !std.bytes.eq(obj.view_of()[sh..(sh + 8)], b".drectve") { continue }
+        let size = std.bytes.load_u32_le(obj.view_of(), sh + 16).to_u64()
+        let off = std.bytes.load_u32_le(obj.view_of(), sh + 20).to_u64()
+        if size == 0 { continue }
+        if off < tbl.offset + tbl.count * 40u64 || off > obj.len() || size > obj.len() - off { return .None }
+        let opts = coff_archive_directives(obj.view_of()[off..(off + size)], prefix, mut aliases) ?? return .None
+        for j in 0..size { obj.set(off + j, ' ') }
+        if opts.len() <= size {
+            for j in 0..opts.len() { obj.set(off + j, opts.byte(j)) }
+        } else {
+            if opts.len() > std.u32.MAX.to_u64() - obj.len() { return .None }
+            obj.put_u32_le(sh + 16, opts.len().to_u32())
+            let end = obj.len().to_u32()
+            obj.put_u32_le(sh + 20, end)
+            obj.push_str(opts)
+        }
+        changed = true
+    }
+    .Some(changed)
+}
+
+/// `qL` flattens archive inputs and appends every member, including equal basenames.
+/// The COFF writer emits both linker members and basename-only paths. `D` fixes timestamps.
+priv fn link_coff_static_archive(
+    plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64,
+) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let tools = coff_archive_tools(cc_path)?
+    let at = "archive ${plan.out_path}"
+    let dir = "${scratch.rsp}.d"
+    std.os.mkdir(dir, 448)?
+    defer { std.os.remove_all(dir) ?? () }
+    let prefix = rt_prefix_effective(plan.rt_prefix)
+    let aliases: Vec<str> = []
+    let members = link_dedup_objects_for(plan, inputs, true)
+    let blood_count = link_dedup_objects_for(plan, LinkInputs {}, true).len()
+    write_file_bytes(scratch.tmp, b"!<arch>\n")?
+    defer std.os.unlink_quiet(scratch.tmp)
+    let response = ""
+    let obj = std.bytes.Bytes.new()
+    for i in 0..members.len() {
+        if i < blood_count {
+            obj.clear()
+            std.os.read_file(members[i], mut obj)?
+            let .Some(changed) = coff_archive_patch(mut obj, prefix, mut aliases) else {
+                fail .Cc { at, exit: 1, stderr: "expected an x64 COFF object at ${members[i]}" }
+            }
+            if changed {
+                let sub = join_root_rel(dir, "$i")
+                std.os.mkdir(sub, 448)?
+                let path = join_root_rel(sub, path_basename(members[i]))
+                write_file_bytes(path, obj.view_of())?
+                response.push(rsp_word(safe_arg_path(path)))
+                continue
+            }
+        }
+        response.push(rsp_word(members[i]))
+    }
+    write_rsp_exclusive(scratch.rsp, response)?
+    defer std.os.unlink_quiet(scratch.rsp)
+    let output = safe_arg_path(scratch.tmp)
+    let cmd = std.sys.argv_command([tools.ar, "--format=coff", "--rsp-quoting=posix", "qcsDL", output.clone(), "@${scratch.rsp}"])
+    link_run_tool(cmd, at, .None)?
+    if prefix != "" {
+        let .Some(nm) = tools.nm else {
+            fail .Spawn { at, path: "llvm-nm (${host_tool_install_hint("llvm-nm")})" }
+        }
+        let .Some(copy) = tools.objcopy else {
+            fail .Spawn { at, path: "llvm-objcopy (${host_tool_install_hint("llvm-objcopy")})" }
+        }
+        let list = std.sys.command(nm)
+        std.sys.arg(mut list, "--export-symbols")
+        std.sys.arg(mut list, output)
+        let symbols = provide { std.sys.SystemProcess } { link_run_process(list, at)?.stdout }
+        if symbols == "" {
+            fail .Cc { at, exit: 1, stderr: "llvm-nm returned no external definitions for --rt-prefix" }
+        }
+        let map = join_root_rel(dir, "symbols.txt")
+        write_rsp_exclusive(map, coff_archive_renames(symbols, plan.export_symbols.clone() ?? [], prefix, aliases)?)?
+        let rename = std.sys.argv_command([copy, "--redefine-syms=$map", output])
+        link_run_tool(rename, at, .None)?
+    }
+    link_publish(plan, scratch)?
+    LinkReceipt {
+        bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(),
+        link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000,
+    }
+}

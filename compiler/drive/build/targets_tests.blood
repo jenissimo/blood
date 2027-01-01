@@ -630,7 +630,7 @@ test "K2 --emit-header refuses an alias only visible after linking without overw
             assert std.sys.Fs.stat(ok_hdr)?.file_id() == ok_hdr_id
 
             // StaticLib also refuses an aliased header on the first build without leaving an orphan archive.
-            if blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host) {
+            if blood.drive_core.staticlib_target_refusal(host, host.triple(), .Off) is .None {
                 let st_out = "$dir/st/$composed.a"
                 let st_hdr = "$dir/st/$decomposed.a"
                 let st_res = tgt_run(tgt_inv(db, Command.Build { entry: "app", out: st_out.clone(), kind: .StaticLib, emit_header: .Some(st_hdr.clone()) }), root)?
@@ -780,12 +780,31 @@ test "K2 --cdylib links ordered @export roots with a C header, warms through obj
         assert tgt_read(header)? == text
         assert tgt_count_receipts("$dir/db/k2-objects/object_receipt") == receipts
         let host = blood.drive_core.host_target()
-        if blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host) {
-            let archive = "$dir/libapp.a"
+        if blood.drive_core.staticlib_target_refusal(host, host.triple(), .Off) is .None {
+            let archive = if host == blood.drive_core.WINDOWS_X64 { "$dir/app.lib" } else { "$dir/libapp.a" }
             let static_cmd = Command.Build { entry: "app", out: archive.clone(), kind: .StaticLib, emit_header: .Some("$dir/include/libapp-static.h") }
             let built = tgt_run(tgt_inv("$dir/db", static_cmd), root)?
             assert built.code == 0u8 && std.sys.Fs.exists(archive)?
             assert std.text.contains(tgt_read("$dir/include/libapp-static.h")?, "b_add")
+            if host == blood.drive_core.WINDOWS_X64 {
+                tgt_write("$dir/main.c", """
+                    #include "include/libapp-static.h"
+                    int main(void) {
+                        blood_thread_enter();
+                        int ok = b_add(3, 4) == 7 && b_mul(2, 3) == 6 && !blood_last_trap_code();
+                        blood_thread_leave();
+                        return !ok;
+                    }
+                    """)?
+                let link = std.sys.argv_command([
+                    blood.drive_core.cc_program(), "-fuse-ld=lld", "$dir/main.c", archive, "-lsynchronization", "-o", "$dir/host.exe",
+                ])
+                let linked = std.sys.Process.run_status(link)?
+                if !(linked.status is .Code { code: 0 }) { std.os.eprint(linked.stderr)? }
+                assert linked.status is .Code { code: 0 }
+                assert std.sys.Process.run_status(std.sys.command("$dir/host.exe"))?.status is .Code { code: 0 }
+                assert !std.sys.Fs.exists("$dir/host.lib")?
+            }
         }
     }
 }
@@ -1136,8 +1155,13 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     ] {
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
-    let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
-    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux/Android ELF targets only; 'windows-x64' is not supported"
+    for win in ["windows-x64", "x86_64-pc-windows-msvc"] {
+        assert qv2_link_refusal(.StaticLib, win, .Some("app.h")) is .None
+        assert qv2_link_refusal(.StaticLib, win, .None, "", .Blame, .Thin) is .Some(why) && why.contains("--lto off")
+        assert qv2_link_refusal(.StaticLib, win, .None, "", .Blame, .Full) is .Some(why) && why.contains("--lto off")
+        assert qv2_link_refusal(.CDylib, win, .None, "", .Blame, .Thin) is .None
+    }
+    assert qv2_link_refusal(.StaticLib, "windows-arm64", .None) is .Some(_)
     assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
     for wasm in [
         "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-unknown", "wasm32-wasi",

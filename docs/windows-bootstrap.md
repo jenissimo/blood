@@ -1,7 +1,6 @@
 # Blood on Windows
 
-Windows x86-64 (`x86_64-pc-windows-msvc`) is experimental in `0.x`. Blood runs there as a native
-program: no MinGW, no POSIX layer, no C shims.
+Native Windows x86-64 (`x86_64-pc-windows-msvc`) is experimental in `0.x`.
 
 | Part | State |
 |---|---|
@@ -33,18 +32,16 @@ If the [latest release](https://github.com/anomalyco/blood/releases/latest) has
 
 ## Build it from source
 
-The first compiler comes from a machine that already runs Blood.
-
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. No Clang is needed there;
-   `bootstrap.ps1` runs it on Windows:
+1. On macOS, Linux or WSL2 with Blood installed, emit LLVM IR from a checkout.
+   `bootstrap.ps1` runs Clang on Windows.
 
    ```sh
    blood load --stage-only .
    blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
-2. Copy `ir-win` to Windows. Open Visual Studio's x64 Native Tools prompt (its plain developer prompts
-   target 32-bit x86), start `powershell`, and build the first compiler:
+2. Copy `ir-win` to Windows. Start `powershell` in Visual Studio's x64 Native Tools prompt
+   (the default targets x86) and build the seed compiler.
 
    ```powershell
    powershell -File ir-win\bootstrap.ps1
@@ -107,6 +104,18 @@ and per-monitor scaling (desktop apps). For a C-callable DLL:
 ```powershell
 blood build my_lib --emit cdylib --emit-header my_lib.h -o my_lib.dll
 ```
+
+## Static libraries
+
+Use `llvm-ar` and an x64 Native Tools prompt. Include `mylib.h` in `host.c`.
+
+```bat
+blood build mylib --emit staticlib --lto off --emit-header mylib.h -o mylib.lib
+cl host.c mylib.lib synchronization.lib
+```
+
+Add system libraries as needed. For multiple archives, use unique exports and distinct
+non-default `--rt-prefix` values (needs `llvm-nm` and `llvm-objcopy`).
 
 ## Check a change
 

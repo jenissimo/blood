@@ -293,9 +293,9 @@ test "emit_compile_partitioned strips LTO only from EntryShard and library metad
             let fn_bytes = ort_read(emit_obj_path(real_scratch, host_thin, fh))?
             let meta_bytes = ort_read(emit_obj_path(real_scratch, host_base, mh))?
             let entry_bytes = ort_read(emit_obj_path(real_scratch, host_base, eh))?
-            assert lp_is_llvm_bitcode(fn_bytes.view_of())
-            assert !lp_is_llvm_bitcode(meta_bytes.view_of())
-            assert !lp_is_llvm_bitcode(entry_bytes.view_of())
+            assert blood.drive_core.is_llvm_bitcode(fn_bytes.view_of())
+            assert !blood.drive_core.is_llvm_bitcode(meta_bytes.view_of())
+            assert !blood.drive_core.is_llvm_bitcode(entry_bytes.view_of())
             assert !std.os.exists(emit_obj_path(real_scratch, host_thin, mh))?
             assert !std.os.exists(emit_obj_path(real_scratch, host_thin, eh))?
         }

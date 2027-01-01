@@ -2713,6 +2713,16 @@ test "lp_plan_output_companions aligns Managed and External Windows PDB gating a
             kind: blood.drive_core.LinkKind.Executable,
         }
 
+        // A static archive never owns a PDB, even for managed staged publication.
+        let lib = blood.drive_core.LinkPlan { out_path: "/out/app.lib", kind: .StaticLib, ..plan.clone() }
+        blood.drive_core.disk_replace(mut disk, lib.out_path, std.bytes.of_str("archive"))?
+        blood.drive_core.disk_replace(mut disk, "/out/app.lib.pdb", std.bytes.of_str("user"))?
+        assert capture_output_receipt(lib, .None, mut disk) is .Some(_)
+        let present: Vec<OutputFileStamp> = []
+        let absent: Vec<str> = []
+        let staged = lp_plan_output_companions(lib, lib.knobs, "/stage/app.lib", .Managed, .Staged, mut present, mut absent, mut disk)
+        assert staged.ok && staged.sidecars.pdb is .None && !absent.contains("/out/app.lib.pdb")
+
         // Managed + !keep_syms: Live fails closed on unexpected sibling `.pdb` (matching
         // `capture_output_receipt`); Staged records it absent and plans retirement with `present: false`.
         assert capture_output_receipt(plan, .None, mut disk) is .None

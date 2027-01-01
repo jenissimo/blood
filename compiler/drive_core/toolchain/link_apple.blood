@@ -497,15 +497,17 @@ priv fn staticlib_resolve_bundled_archives(target: Target, inputs: LinkInputs) -
 priv fn link_static_archive_prepare(plan: view LinkPlan, inputs: LinkInputs) -> Result<Vec<str>, str> needs { std.os.Libc } {
     let target = plan.target
     let is_apple = target.obj_format() is compiler.ObjFormat.MachO
-    let is_elf = target.is_elf()
-    if !is_apple && !is_elf {
-        return .Err("static archives are supported for arm64 Apple and Linux/Android ELF targets only; target '${target.triple()}' has no static archive writer")
-    }
-    if is_apple && !link_is_apple_arm64(target) {
-        return .Err("static archives support Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); target '${target.triple()}' is not one of them")
+    if staticlib_target_refusal(target, target.triple(), plan.knobs.lto) is .Some(why) {
+        return .Err(why)
     }
     if is_apple && plan.debug_symbols && staticlib_needs_lto_prelink(plan) {
         return .Err("--symbols cannot preserve DWARF in an Apple LTO static archive; use --lto off")
+    }
+    if target.is_coff() {
+        if inputs.libs.len() > 0 || inputs.lib_dirs.len() > 0 || inputs.frameworks.len() > 0 || inputs.ld_flags.len() > 0 {
+            return .Err("static archive cannot embed a package's -l/-L/-framework/ld flags; the app linking '${plan.out_path}' must link them")
+        }
+        return .Ok([])
     }
     let .Some(bundled) = staticlib_resolve_bundled_archives(target, inputs) else {
         return .Err("static archive cannot embed a package's -l/-L/-framework/ld flags; the app linking '${plan.out_path}' must link them")
@@ -776,19 +778,23 @@ priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrel
     argv
 }
 
-/// Build a static `.a` archive with a symbol table (no image, no signature): arm64 Apple targets
+/// Build a static archive with a symbol table (no image, no signature): arm64 Apple targets
 /// use the selected Apple `libtool`, first running `ld -r` when `--rt-prefix` or LTO is active
 /// (lowering ThinLTO/FullLTO bitcode to a native Mach-O `prelink.o` with the compiler driver's
 /// matching `libLTO.dylib`, staged under a fixed basename inside an exclusive directory so no pid
 /// or nonce leaks into the archive header). Static `.a` libraries resolved from `inputs.lib_dirs`
 /// (such as `Ffi.archives`) are bundled in: passed to `ld -r` when prelinking (so `--rt-prefix`
 /// localizes their symbols too) or merged directly by `libtool -static`. Linux and Android ELF
-/// targets delegate to [[link_elf_static_archive]]. The binary linking the archive supplies system libraries, the
+/// targets delegate to [[link_elf_static_archive]] and Windows x64 to [[link_coff_static_archive]].
+/// The binary linking the archive supplies system libraries, the
 /// SDK, and any code signature.
 pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let bundled = match link_static_archive_prepare(plan, inputs) {
         .Ok(archives) => archives
         .Err(why) => fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr: why }
+    }
+    if plan.target.is_coff() {
+        return link_coff_static_archive(plan, inputs, cc_path, scratch, started_ns)?
     }
     if plan.target.is_elf() {
         return link_elf_static_archive(plan, inputs, bundled.view_of(), cc_path, scratch, started_ns)?

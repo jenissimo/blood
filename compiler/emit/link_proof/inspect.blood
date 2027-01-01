@@ -2,11 +2,6 @@
 /// ELF64 `.deplibs`, WebAssembly, and bitcode rejection) for `link_proof.blood`.
 namespace blood.emit;
 
-priv fn lp_is_llvm_bitcode(b: [u8]) -> bool {
-    std.bytes.starts_with(b, [0x42u8, 0x43u8, 0xc0u8, 0xdeu8])
-        || std.bytes.starts_with(b, [0xdeu8, 0xc0u8, 0x17u8, 0x0bu8])
-}
-
 /// Outcome of inspecting a link input's structure and autolink/re-export directives.
 /// `HasReexport` is structurally valid with no `LC_LINKER_OPTION`, but may re-export symbols from
 /// an unhashed library (Mach-O `.tbd` stub, `LC_SUB_UMBRELLA`, `LC_SUB_LIBRARY`, or
@@ -21,7 +16,7 @@ priv enum LinkInputInspect { Clean, HasReexport, Reject }
 /// `LC_REEXPORT_DYLIB` (`0x1F | LC_REQ_DYLD`) so a later invalid or `LC_LINKER_OPTION` command
 /// still returns `.Reject`.
 priv fn macho_thin_inspect(slice: [u8], require_64: bool) -> LinkInputInspect {
-    if slice.len() < 28 || lp_is_llvm_bitcode(slice) { return .Reject }
+    if slice.len() < 28 || blood.drive_core.is_llvm_bitcode(slice) { return .Reject }
     let magic = std.bytes.load_u32_le(slice, 0)
     let hdr_len: u64 = if magic == 0xFEED_FACFu32 {
         32u64
@@ -133,7 +128,7 @@ priv fn macho_ar_inspect(bytes: [u8]) -> LinkInputInspect {
 /// on malformed load commands, on LTO bitcode, or on any `LC_LINKER_OPTION` (`0x2D`) command;
 /// returns `.HasReexport` when valid and any slice/member carries an umbrella/re-export command.
 priv fn macho_inspect(bytes: [u8], is_job_obj: bool) -> LinkInputInspect {
-    if bytes.len() < 4 || lp_is_llvm_bitcode(bytes) || std.bytes.starts_with(bytes, b"!<thin>\n") {
+    if bytes.len() < 4 || blood.drive_core.is_llvm_bitcode(bytes) || std.bytes.starts_with(bytes, b"!<thin>\n") {
         return .Reject
     }
     if is_job_obj {
@@ -335,10 +330,6 @@ priv fn lp_coff_section_is_drectve(b: [u8], raw8: [u8], strtab_off: u64, has_str
     }
 }
 
-priv fn lp_is_coff_machine(m: u16) -> bool {
-    m == 0x8664u16 || m == 0xAA64u16 || m == 0xA641u16 || m == 0xA64Eu16 || m == 0x014Cu16 || m == 0x01C4u16
-}
-
 /// Inspect a Windows COFF `.obj` (or `.lib` archive member when `allow_short_import` is true):
 /// fails closed on `/bigobj` or LTCG (`00 00 FF FF` with `Version != 0` or standalone `.obj`),
 /// malformed COFF headers/sections, or non-CRT `.drectve` autolink directives.
@@ -349,8 +340,8 @@ priv fn lp_coff_obj_inspect_with_buf(
     mut win_crt_libs: Vec<str>,
     mut win_crt_seen: Set<str>,
 ) -> bool {
-    let policy: CoffImportPolicy = if allow_short_import { .AllowShort } else { .Reject }
-    let tbl = match coff_classify_header(b, policy) {
+    let policy: blood.drive_core.CoffImportPolicy = if allow_short_import { .AllowShort } else { .Reject }
+    let tbl = match blood.drive_core.coff_classify_header(b, policy) {
         .Invalid => return false
         .ShortImport => return true
         .Object(t) => t
@@ -479,13 +470,13 @@ priv fn lp_inspect_coff_archive_strict(
 /// non-ELF64 or malformed images, and delegates `SHT_LLVM_DEPENDENT_LIBRARIES` parsing and entry
 /// validation to [[blood.drive_core.push_elf64_file_deplibs]].
 priv fn lp_push_elf64_file_deplibs_strict(bytes: [u8], mut out: Vec<str>, mut seen: Set<str>) -> bool {
-    if lp_is_llvm_bitcode(bytes) { return false }
+    if blood.drive_core.is_llvm_bitcode(bytes) { return false }
     let .Some(file) = binfmt.parse_elf64(bytes) else { return false }
     blood.drive_core.push_elf64_file_deplibs(mut out, mut seen, bytes, file) is .Ok
 }
 
 priv fn lp_push_elf_deplibs_strict(bytes: [u8], mut out: Vec<str>, mut seen: Set<str>) -> bool {
-    if bytes.len() == 0 || lp_is_llvm_bitcode(bytes) { return false }
+    if bytes.len() == 0 || blood.drive_core.is_llvm_bitcode(bytes) { return false }
     if std.bytes.starts_with(bytes, b"!<thin>\n") { return false }
     if std.bytes.starts_with(bytes, b"!<arch>\n") {
         let .Some(spans) = lp_ar_object_spans(bytes) else { return false }
@@ -513,7 +504,7 @@ priv fn lp_inspect_link_input_bytes(
     mut win_crt_libs: Vec<str>,
     mut win_crt_seen: Set<str>,
 ) -> LinkInputInspect {
-    if b.len() < 4 || std.bytes.starts_with(b, b"!<thin>\n") || lp_is_llvm_bitcode(b) {
+    if b.len() < 4 || std.bytes.starts_with(b, b"!<thin>\n") || blood.drive_core.is_llvm_bitcode(b) {
         return .Reject
     }
     let ok: bool = match fmt {
@@ -582,90 +573,6 @@ priv const MACHO_S_MOD_TERM_FUNC_POINTERS: u32 = 0x0Au32
 priv const MACHO_S_INIT_FUNC_OFFSETS: u32 = 0x16u32
 priv const MACHO_MAX_FAT_SLICES: u32 = 64u32
 
-@derive(Copy, Eq)
-priv struct CoffSectionTable {
-    priv offset: u64
-    priv count: u64
-    priv strtab_off: u64
-    priv has_strtab: bool
-    priv symtab_valid: bool
-}
-
-@derive(Copy, Eq)
-priv enum CoffImportPolicy { Reject, AllowShort }
-
-@derive(Copy, Eq)
-priv enum CoffHeaderKind {
-    Invalid
-    ShortImport
-    Object(CoffSectionTable)
-}
-
-/// Shared COFF header classifier for `.drectve` and init-section inspection.
-/// Rejects LLVM bitcode, `/bigobj` (`Version == 2`), LTCG/CIL (`Version == 1`), standalone
-/// `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) or empty zeroed headers, malformed or out-of-bounds
-/// short import payloads, and out-of-bounds section tables.
-priv fn coff_classify_header(b: [u8], imports: CoffImportPolicy) -> CoffHeaderKind {
-    if b.len() < 20 || lp_is_llvm_bitcode(b) { return .Invalid }
-    let sig1 = std.bytes.load_u16_le(b, 0)
-    let sig2 = std.bytes.load_u16_le(b, 2)
-    if sig1 == 0u16 && sig2 == 0xFFFFu16 {
-        if imports is .Reject { return .Invalid }
-        let ver = std.bytes.load_u16_le(b, 4)
-        let mach = std.bytes.load_u16_le(b, 6)
-        let data_size = std.bytes.load_u32_le(b, 12).to_u64()
-        let type_info = std.bytes.load_u16_le(b, 18)
-        if ver != 0u16 || !lp_is_coff_machine(mach) || data_size == 0 || data_size > b.len() - 20 {
-            return .Invalid
-        }
-        if !coff_short_import_names_valid(b[20..(20 + data_size)], type_info) {
-            return .Invalid
-        }
-        return .ShortImport
-    }
-    let symtab_off = std.bytes.load_u32_le(b, 8).to_u64()
-    let num_syms = std.bytes.load_u32_le(b, 12).to_u64()
-    // `IMAGE_FILE_MACHINE_UNKNOWN` (`sig1 == 0`) is used by MSVC CRT alias/metadata archive
-    // members (`oldnames.lib`, `msvcrt.lib`, `libcmt.lib`); reject it standalone or when empty.
-    if sig1 == 0u16 {
-        if imports is .Reject || (sig2 == 0u16 && num_syms == 0) { return .Invalid }
-    } else if !lp_is_coff_machine(sig1) {
-        return .Invalid
-    }
-    let count = sig2.to_u64()
-    let opt_size = std.bytes.load_u16_le(b, 16).to_u64()
-    let offset = 20u64 + opt_size
-    if offset > b.len() || count > (b.len() - offset) / 40u64 { return .Invalid }
-    let headers_end = offset + count * 40u64
-    let has_strtab = symtab_off >= headers_end && symtab_off <= b.len()
-        && num_syms <= (b.len() - symtab_off) / 18u64
-    let symtab_valid = if symtab_off == 0 { num_syms == 0 } else { has_strtab }
-    let strtab_off = if has_strtab { symtab_off + num_syms * 18u64 } else { 0u64 }
-    .Object(CoffSectionTable { offset, count, strtab_off, has_strtab, symtab_valid })
-}
-
-/// Validate the `Type`/`NameType` bitfield and NUL-terminated payload of a COFF
-/// `IMPORT_OBJECT_HEADER` (`Version == 0`): `SymbolName\0DllName\0` for `NameType` 0..=3, or
-/// `SymbolName\0DllName\0ExportName\0` for `IMPORT_OBJECT_NAME_EXPORTAS` (4, used by ARM64EC).
-priv fn coff_short_import_names_valid(data: [u8], type_info: u16) -> bool {
-    let import_type = type_info & 0x3u16
-    let name_type = (type_info >> 2) & 0x7u16
-    let reserved = type_info >> 5
-    if import_type > 2u16 || reserved != 0u16 { return false }
-    let expected: u64 = if name_type <= 3u16 { 2u64 } else if name_type == 4u16 { 3u64 } else { return false }
-    if data.len() < expected * 2u64 || data[data.len() - 1] != 0u8 { return false }
-    let parts: u64 = 0
-    let seg_start: u64 = 0
-    for i in 0..data.len() {
-        if data[i] == 0u8 {
-            if i == seg_start { return false }
-            parts += 1
-            seg_start = i + 1
-        }
-    }
-    parts == expected && std.bytes.is_valid_utf8(data)
-}
-
 /// Validate a universal Mach-O slice table whose entries fit in both `bytes` (which may be a
 /// leading prefix of the file) and `file_len`, with every slice in `[table_end, file_len]`.
 priv fn macho_fat_slice_spans(
@@ -711,7 +618,7 @@ priv fn elf_is_init_section_name(name: str) -> bool {
 }
 
 priv fn elf64_init_sections(bytes: [u8]) -> ObjectInitSections {
-    if lp_is_llvm_bitcode(bytes) { return .Unknown }
+    if blood.drive_core.is_llvm_bitcode(bytes) { return .Unknown }
     let .Some(file) = binfmt.parse_elf64(bytes) else { return .Unknown }
     if file.shdrs.len() == 0 { return .Unknown }
     let si = file.ehdr.e_shstrndx
@@ -766,7 +673,7 @@ priv fn macho_is_init_section(sec: binfmt.Section64) -> bool {
 }
 
 priv fn macho_thin_init_sections(slice: [u8]) -> ObjectInitSections {
-    if lp_is_llvm_bitcode(slice) { return .Unknown }
+    if blood.drive_core.is_llvm_bitcode(slice) { return .Unknown }
     let .Some(file) = binfmt.parse_macho64_at(slice, 0, slice.len()) else { return .Unknown }
     for sec in file.sections {
         if macho_is_init_section(sec) { return .Present }
@@ -783,8 +690,8 @@ priv fn coff_is_init_section_name(name: [u8]) -> bool {
         || std.bytes.eq(name, b".dtors") || std.bytes.starts_with(name, b".dtors.")
 }
 
-priv fn coff_obj_init_sections(b: [u8], imports: CoffImportPolicy) -> ObjectInitSections {
-    let tbl = match coff_classify_header(b, imports) {
+priv fn coff_obj_init_sections(b: [u8], imports: blood.drive_core.CoffImportPolicy) -> ObjectInitSections {
+    let tbl = match blood.drive_core.coff_classify_header(b, imports) {
         .Invalid => return .Unknown
         .ShortImport => return .Absent
         .Object(t) => t
@@ -836,7 +743,7 @@ priv fn ar_init_sections(bytes: [u8], spans: Vec<(u64, u64)>, format: compiler.O
 /// thin archives, non-relocatable images, unsupported formats (such as Wasm or 32-bit Mach-O), or
 /// malformed outer headers so callers fail closed.
 priv fn object_init_sections(bytes: [u8], format: compiler.ObjFormat) -> ObjectInitSections {
-    if bytes.len() < 4 || std.bytes.starts_with(bytes, b"!<thin>\n") || lp_is_llvm_bitcode(bytes) {
+    if bytes.len() < 4 || std.bytes.starts_with(bytes, b"!<thin>\n") || blood.drive_core.is_llvm_bitcode(bytes) {
         return .Unknown
     }
     match format {
