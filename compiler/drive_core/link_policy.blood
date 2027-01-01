@@ -117,7 +117,7 @@ pub fn staticlib_target_refusal(target: Target, shown: str, lto: LtoMode) -> Opt
         }
         return .None
     }
-    if target.is_elf() || link_is_apple_arm64(target) { return .None }
+    if link_is_linux_elf(target) || target.is_android() || link_is_apple_arm64(target) { return .None }
     if link_is_apple(target) {
         return .Some("--staticlib supports Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64). '$shown' is not one of them")
     }
