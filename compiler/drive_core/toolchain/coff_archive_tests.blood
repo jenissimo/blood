@@ -11,6 +11,35 @@ test "COFF archives rename each internal definition and keep only the public C s
     assert (try coff_archive_renames("bad#name\n", [], "alpha")) is .Err(.Cc)
 }
 
+test "native COFF directives follow only the actual rename map" {
+    let names = Map.new<str, str>()
+    names.insert("bar", "private_bar")
+    let changed = false
+    let got = coff_native_directives(" /alternatename:foo=bar /DEFAULTLIB:kernel32.lib /EXPORT:bar /INCLUDE:bar", names, mut changed) ?? { assert false; return }
+    assert changed
+    assert got.contains("/alternatename:foo=private_bar")
+    assert got.contains("/DEFAULTLIB:kernel32.lib")
+    assert got.contains("/EXPORT:bar=private_bar")
+    assert got.contains("/INCLUDE:private_bar")
+    changed = false
+    let quoted = coff_native_directives(" \"/ALTERNATENAME:foo=bar\" /EXPORT:\"public\"=\"bar\",DATA", names, mut changed) ?? { assert false; return }
+    assert changed && quoted.contains("\"/ALTERNATENAME:foo=private_bar\"")
+    assert quoted.contains("/EXPORT:\"public\"=\"private_bar\",DATA")
+    changed = false
+    let external = coff_native_directives(" /alternatename:foo=external", names, mut changed) ?? { assert false; return }
+    assert !changed && external.contains("/alternatename:foo=external")
+}
+
+test "COFF member staging rejects Windows aliases and special files" {
+    for name in ["a.obj", "space name.obj", "猫.obj", "COM10.obj", "normal"] {
+        assert coff_safe_member_name(name)
+    }
+    for name in ["", ".", "..", "x/y.obj", "x\\y.obj", "c:foo.obj", "file.", "file ",
+                 "CON", "nul.obj", "CON .obj", "CONOUT$$.obj", "COM1.obj", "LPT².obj", "x?y.obj", "bad\x00.obj"] {
+        assert !coff_safe_member_name(name)
+    }
+}
+
 test "COFF archives refuse bitcode and link-only inputs before touching the output" {
     provide { std.os.Libc } {
         let plan = LinkPlan { objects: ["app.obj"], out_path: "app.lib", kind: .StaticLib, target: WINDOWS_X64 }
@@ -57,16 +86,18 @@ test "COFF archives preserve native directives and isolate TLS across two librar
                 __declspec(dllexport) int ${name}_go(int x) { state = x; return x + helper() + fallback(); }
                 """
             write_rsp("$dir/$name.c", src)?
-            write_rsp("$dir/helper.c", "#pragma comment(lib, \"kernel32.lib\")\nint helper(void) { return $id; }\n")?
+            write_rsp("$dir/helper.c", "#pragma comment(lib, \"kernel32.lib\")\n#pragma comment(linker, \"/alternatename:${name}_fallback=${name}_default\")\nextern int ${name}_fallback(void);\n__declspec(dllexport) int ${name}_default(void) { return 2; }\nint helper(void) { return $id + ${name}_fallback(); }\n")?
             assert run_cmd_ok([cc.clone(), "-c", "$dir/$name.c", "-o", "$dir/$name obj.obj"])
             assert run_cmd_ok([cc.clone(), "-c", "$dir/helper.c", "-o", "$dir/helper.obj"])
+            let ar = find_host_tool_for_cc("llvm-ar", .Llvm, cc) ?? { assert false; return }
+            assert run_cmd_ok([ar, "--format=coff", "qcsD", "$dir/${name}-helper.lib", "$dir/helper.obj"])
             let output = "$dir/$name.lib"
             write_file_bytes("$output.pdb", b"user")?
             let plan = LinkPlan {
                 objects: ["$dir/$name obj.obj"], out_path: output.clone(), target: WINDOWS_X64,
                 kind: .StaticLib, export_symbols: .Some(["${name}_go"]), rt_prefix: name.clone(),
             }
-            let inputs = LinkInputs { native_objs: ["$dir/helper.obj"] }
+            let inputs = LinkInputs { native_objs: ["$dir/${name}-helper.lib"] }
             let _ = link_objects_with(plan, inputs, cc)?
             assert link_test_read_text("$output.pdb")? == "user"
             let bytes = disk_read(mut disk, output)?
@@ -78,7 +109,8 @@ test "COFF archives preserve native directives and isolate TLS across two librar
             assert ar.members[2].name == "$name obj.obj"
             assert ar.members[3].name == "helper.obj"
             assert link_bytes_has(bytes.view_of(), "__blood$$${name}$$state")
-            assert !link_bytes_has(bytes.view_of(), "/EXPORT:")
+            assert !link_bytes_has(bytes.view_of(), "/EXPORT:${name}_go")
+            assert link_bytes_has(bytes.view_of(), "/EXPORT:${name}_default=__blood$$${name}$$${name}_default")
             assert link_bytes_has(bytes.view_of(), "/alternatename:__blood$$${name}$$fallback=__blood$$${name}$$default_fallback")
             assert link_bytes_has(bytes.view_of(), "kernel32.lib")
             let _ = link_objects_with(plan, inputs, cc)?
@@ -88,7 +120,7 @@ test "COFF archives preserve native directives and isolate TLS across two librar
             int alpha_go(int), beta_go(int);
             int alpha_last_trap_code(void), beta_last_trap_code(void);
             int main(void) {
-                if (alpha_go(1) != 21 || beta_go(2) != 42) return 1;
+                if (alpha_go(1) != 23 || beta_go(2) != 44) return 1;
                 return alpha_last_trap_code() != 1 || beta_last_trap_code() != 2;
             }
             """)?
@@ -97,6 +129,7 @@ test "COFF archives preserve native directives and isolate TLS across two librar
         if exit_code(linked.status) != 0 { std.os.eprint(linked.stderr)? }
         assert exit_code(linked.status) == 0
         assert run_cmd_ok(["$dir/app.exe"])
-        assert !std.os.exists("$dir/app.lib")?
+        // The native /EXPORT directives intentionally produce an import lib.
+        assert std.os.exists("$dir/app.lib")?
     }
 }

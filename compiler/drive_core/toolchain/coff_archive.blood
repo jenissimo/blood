@@ -113,6 +113,126 @@ priv fn coff_archive_patch(mut obj: std.bytes.Bytes, prefix: str, mut aliases: V
     .Some(changed)
 }
 
+// User-provided COFF members retain their linker directives. Rewrite only
+// symbol operands actually present in objcopy's map: an undefined external
+// fallback must remain available to the final host link.
+priv fn coff_native_mapped_symbol(name: str, names: Map<str, str>) -> Option<str> {
+    let quoted = name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"")
+    let bare = if quoted { name[1..name.len() - 1].clone() } else { name.clone() }
+    let value = names.get_cloned(bare) ?? return .None
+    .Some(if quoted { "\"$value\"" } else { value })
+}
+
+priv fn coff_native_directives(raw: [u8], names: Map<str, str>, mut changed: bool) -> Option<str> {
+    let text = (try std.bytes.to_str_ascii(raw)).ok() ?? return .None
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) <= ' ' { i += 1; continue }
+        let start = i
+        let quoted = false
+        while i < text.len() {
+            let c = text.byte(i)
+            if !quoted && c <= ' ' { break }
+            if c == '"' { quoted = !quoted }
+            i += 1
+        }
+        if quoted { return .None }
+        let token = text[start..i].clone()
+        let wrapped = token.len() >= 2 && token.starts_with("\"") && token.ends_with("\"")
+        let opt = if wrapped { token[1..token.len() - 1].clone() } else { token.clone() }
+        let lower = std.text.ascii_lower_str(opt)
+        let sep = if lower.starts_with("/alternatename:") || lower.starts_with("-alternatename:") { 15u64 }
+                  else if lower.starts_with("/include:") || lower.starts_with("-include:") { 9u64 }
+                  else if lower.starts_with("/export:") || lower.starts_with("-export:") { 8u64 }
+                  else { 0u64 }
+        if sep == 0 { out.push(" $token"); continue }
+        let head = opt[..sep].clone()
+        let arg = opt[sep..].clone()
+        let arg_quoted = arg.len() >= 2 && arg.starts_with("\"") && arg.ends_with("\"")
+        let body = if arg_quoted { arg[1..arg.len() - 1].clone() } else { arg.clone() }
+        let result = body.clone()
+        if sep == 15 {
+            let pair = (try std.text.split_once(body, "=")).ok() ?? return .None
+            let left = coff_native_mapped_symbol(pair.before, names) ?? pair.before.clone()
+            let right = coff_native_mapped_symbol(pair.after, names) ?? pair.after.clone()
+            result = "$left=$right"
+        } else if sep == 9 {
+            result = coff_native_mapped_symbol(body, names) ?? body.clone()
+        } else {
+            let comma = body.find(",") ?? body.len()
+            let target = body[..comma].clone()
+            let suffix = body[comma..].clone()
+            if (try std.text.split_once(target, "=")).ok() is .Some(pair) {
+                let internal = coff_native_mapped_symbol(pair.after, names) ?? pair.after.clone()
+                result = "${pair.before}=$internal$suffix"
+            } else if coff_native_mapped_symbol(target, names) is .Some(internal) {
+                // Preserve the public export spelling while naming the new
+                // internal definition explicitly.
+                result = "$target=$internal$suffix"
+            }
+        }
+        let fixed_arg = if arg_quoted { "\"$result\"" } else { result }
+        let fixed = "$head$fixed_arg"
+        if fixed != opt { changed = true }
+        out.push(if wrapped { " \"$fixed\"" } else { " $fixed" })
+    }
+    .Some(out)
+}
+
+priv fn coff_native_patch(mut obj: std.bytes.Bytes, names: Map<str, str>) -> Option<bool> {
+    let .Object(tbl) = coff_classify_header(obj.view_of(), .Reject) else { return .Some(false) }
+    if obj.len() > std.u32.MAX.to_u64() { return .None }
+    let changed = false
+    for i in 0..tbl.count {
+        let sh = tbl.offset + i * 40u64
+        if !std.bytes.eq(obj.view_of()[sh..(sh + 8)], b".drectve") { continue }
+        let size = std.bytes.load_u32_le(obj.view_of(), sh + 16).to_u64()
+        let off = std.bytes.load_u32_le(obj.view_of(), sh + 20).to_u64()
+        if size == 0 { continue }
+        if off < tbl.offset + tbl.count * 40u64 || off > obj.len() || size > obj.len() - off { return .None }
+        let edited = false
+        let opts = coff_native_directives(obj.view_of()[off..(off + size)], names, mut edited) ?? return .None
+        if !edited { continue }
+        for j in 0..size { obj.set(off + j, ' ') }
+        if opts.len() <= size {
+            for j in 0..opts.len() { obj.set(off + j, opts.byte(j)) }
+        } else {
+            if opts.len() > std.u32.MAX.to_u64() - obj.len() { return .None }
+            obj.put_u32_le(sh + 16, opts.len().to_u32())
+            obj.put_u32_le(sh + 20, obj.len().to_u32())
+            obj.push_str(opts)
+        }
+        changed = true
+    }
+    .Some(changed)
+}
+
+// Member names become files in a private staging directory. Refuse Windows
+// aliases and special files rather than altering an archive member's name.
+priv fn coff_safe_member_name(name: str) -> bool {
+    if name == "" || name == "." || name == ".." || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == 127 { return false }
+        match c { '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => return false, _ => {} }
+    }
+    let dot = name.find(".") ?? name.len()
+    let stem = std.text.ascii_lower_str(name[..dot].clone())
+    while stem.ends_with(" ") { stem = stem[..stem.len() - 1].clone() }
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+       stem == "conin$$" || stem == "conout$$" || stem == "clock$$" { return false }
+    for prefix in ["com", "lpt"] {
+        if stem.starts_with(prefix) {
+            let suffix = stem[prefix.len()..].clone()
+            if suffix == "1" || suffix == "2" || suffix == "3" || suffix == "4" || suffix == "5" ||
+               suffix == "6" || suffix == "7" || suffix == "8" || suffix == "9" ||
+               suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+        }
+    }
+    true
+}
+
 /// `qL` flattens archive inputs and appends every member, including equal basenames.
 /// The COFF writer emits both linker members and basename-only paths. `D` fixes timestamps.
 priv fn link_coff_static_archive(
@@ -152,7 +272,8 @@ priv fn link_coff_static_archive(
     write_rsp_exclusive(scratch.rsp, response)?
     defer std.os.unlink_quiet(scratch.rsp)
     let output = safe_arg_path(scratch.tmp)
-    let cmd = std.sys.argv_command([tools.ar, "--format=coff", "--rsp-quoting=posix", "qcsDL", output.clone(), "@${scratch.rsp}"])
+    let publish_scratch = scratch.clone()
+    let cmd = std.sys.argv_command([tools.ar.clone(), "--format=coff", "--rsp-quoting=posix", "qcsDL", output.clone(), "@${scratch.rsp}"])
     link_run_tool(cmd, at, .None)?
     if prefix != "" {
         let .Some(nm) = tools.nm else {
@@ -168,12 +289,81 @@ priv fn link_coff_static_archive(
         if symbols == "" {
             fail .Cc { at, exit: 1, stderr: "llvm-nm returned no external definitions for --rt-prefix" }
         }
+        let renames = coff_archive_renames(symbols, plan.export_symbols.clone() ?? [], prefix, aliases)?
+        let names = Map.new<str, str>()
+        for line in renames.lines() {
+            if line == "" { continue }
+            let pair = (try std.text.split_once(line, " ")).ok() ?? fail .Cc {
+                at, exit: 1, stderr: "invalid COFF symbol rename"
+            }
+            names.insert(pair.before.clone(), pair.after.clone())
+        }
+        if members.len() > blood_count {
+            // qL flattens user archives. Inspect first, and avoid rewriting
+            // the archive when no native directive refers to a mapped name.
+            let archive = std.bytes.Bytes.new()
+            std.os.read_file(scratch.tmp, mut archive)?
+            let ar = binfmt.parse_ar(archive.view_of()) ?? fail .Cc {
+                at, exit: 1, stderr: "cannot inspect the generated COFF archive"
+            }
+            if ar.thin { fail .Cc { at, exit: 1, stderr: "unexpected thin COFF archive" } }
+            let index = 0u64
+            let changed = false
+            for member in ar.members {
+                if member.is_symbol_table || member.is_string_table { continue }
+                let payload = binfmt.span(archive.view_of(), member.data_offset, member.size) ?? fail .Cc {
+                    at, exit: 1, stderr: "invalid COFF archive member"
+                }
+                if index >= blood_count {
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_bytes(payload)
+                    let edited = coff_native_patch(mut bytes, names) ?? fail .Cc {
+                        at, exit: 1, stderr: "invalid native COFF linker directives"
+                    }
+                    if edited { changed = true }
+                }
+                index += 1
+            }
+            if index == 0 { fail .Cc { at, exit: 1, stderr: "empty COFF archive" } }
+            if changed {
+                // Unique staging directories preserve duplicate basenames.
+                let rebuilt = ""
+                index = 0
+                for member in ar.members {
+                    if member.is_symbol_table || member.is_string_table { continue }
+                    let payload = binfmt.span(archive.view_of(), member.data_offset, member.size) ?? fail .Cc {
+                        at, exit: 1, stderr: "invalid COFF archive member"
+                    }
+                    let leaf = member.name
+                    if !coff_safe_member_name(leaf) { fail .Cc { at, exit: 1, stderr: "unsafe COFF archive member name" } }
+                    let sub = join_root_rel(dir, "member-$index")
+                    std.os.mkdir(sub, 448)?
+                    let path = join_root_rel(sub, leaf)
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_bytes(payload)
+                    if index >= blood_count && coff_native_patch(mut bytes, names) is .None {
+                        fail .Cc { at, exit: 1, stderr: "invalid native COFF linker directives" }
+                    }
+                    write_file_bytes(path, bytes.view_of())?
+                    rebuilt.push(rsp_word(safe_arg_path(path)))
+                    index += 1
+                }
+                let rebuild_rsp = join_root_rel(dir, "members.rsp")
+                write_rsp_exclusive(rebuild_rsp, rebuilt)?
+                let rebuild_path = join_root_rel(dir, "rebuilt.lib")
+                write_file_bytes(rebuild_path, b"!<arch>\n")?
+                output = safe_arg_path(rebuild_path)
+                let rebuild = std.sys.argv_command([tools.ar, "--format=coff", "--rsp-quoting=posix", "qcsDL", output.clone(), "@$rebuild_rsp"])
+                link_run_tool(rebuild, at, .None)?
+                publish_scratch.tmp = rebuild_path
+            }
+        }
         let map = join_root_rel(dir, "symbols.txt")
-        write_rsp_exclusive(map, coff_archive_renames(symbols, plan.export_symbols.clone() ?? [], prefix, aliases)?)?
+        write_rsp_exclusive(map, renames)?
         let rename = std.sys.argv_command([copy, "--redefine-syms=$map", output])
         link_run_tool(rename, at, .None)?
     }
-    link_publish(plan, scratch)?
+    link_publish(plan, publish_scratch)?
     LinkReceipt {
         bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(),
         link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000,
