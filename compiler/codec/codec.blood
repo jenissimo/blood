@@ -714,8 +714,18 @@ pub fn encode_into(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
         out = put_member(d)?
         return
     }
-    let est = 64 + d.exprs.len() * 10 + d.types.len() * 4 + ref_wire_bytes(d)
-    out.reserve(est)
+    let base_est = std.u64.saturating_add(
+        64,
+        std.u64.saturating_add(std.u64.saturating_mul(d.exprs.len(), 10), std.u64.saturating_mul(d.types.len(), 4)),
+    )
+    let ref_max = if d.refs.len() >= REF_EST_CAP / 33 { REF_EST_CAP } else { d.refs.len() * 33 }
+    let need = std.u64.saturating_add(base_est, ref_max)
+    if out.cap() < need {
+        // Fresh buffers keep the tighter ref scan; reused buffers reserve the O(1) upper bound so
+        // a non-External ref (such as SelfRef) cannot keep cap below `need` and rescan d.refs.
+        let est = if out.cap() == 0 { std.u64.saturating_add(base_est, ref_wire_bytes(d)) } else { need }
+        out.reserve(est)
+    }
     match d.kind {
         blood.DefKind.Const { origin, ty, value, budget, export_name } => {
             out.push(def_tag_byte(DefTag.Const)); put_origin(mut out, origin); put_type(d, ty, mut out)?; put_expr(d, value, mut out)?
